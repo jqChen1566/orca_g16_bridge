@@ -386,10 +386,15 @@ def parse_route_for_method_basis(route: str):
                    .replace('#T', ' ').replace('#t', ' ')
 
     # Pattern: Method/Basis (most common Gaussian syntax)
+    # Match functionals with optional -D4/-D3BJ suffix, but strip for method name
     # 模式: 泛函/基组 (最常见的 Gaussian 写法)
-    match = re.search(r'\b([a-zA-Z0-9]+)\s*/\s*([a-zA-Z0-9\-\+\*\(\)]+)\b', cleaned)
+    # 匹配带可选 -D4/-D3BJ 后缀的泛函名, 提取纯泛函名
+    match = re.search(r'\b([a-zA-Z0-9]+(?:-[dD]\d[^\s/,]*)?)\s*/\s*([a-zA-Z0-9\-\+\*\(\)]+)\b', cleaned)
     if match:
-        method = match.group(1).lower()
+        method_raw = match.group(1)  # e.g. "B3LYP-D4" or just "B3LYP"
+        # Strip dispersion suffix to get the pure functional name
+        # 去掉色散后缀得到纯泛函名
+        method = re.sub(r'-[dD]\d.*$', '', method_raw).lower()
         basis_raw = match.group(2)
         basis = map_basis(basis_raw)
         return method, basis
@@ -427,6 +432,72 @@ def parse_route_for_method_basis(route: str):
 
 
 # ============================================================================
+# Dispersion Correction Detection / 色散校正检测
+# ============================================================================
+
+# Mapping: Gaussian dispersion keyword → ORCA keyword
+# 色散校正映射: Gaussian → ORCA
+DISPERSION_MAP = {
+    "-d4":    "D4",       # e.g. B3LYP-D4
+    "-d3bj":  "D3BJ",     # e.g. B3LYP-D3BJ
+    "-d3(bj)": "D3BJ",    # e.g. B3LYP-D3(BJ)
+    "gd3bj":  "D3BJ",     # EmpiricalDispersion=GD3BJ
+    "-d3":    "D3ZERO",   # e.g. B3LYP-D3 (zero-damping)
+    "gd3":    "D3ZERO",   # EmpiricalDispersion=GD3
+    "-d2":    "D2",       # e.g. B3LYP-D2
+    "gd2":    "D2",       # EmpiricalDispersion=GD2
+}
+
+
+def parse_dispersion(route: str) -> str:
+    """Detect dispersion correction from Gaussian route line.
+
+    从 Gaussian route 行检测色散校正关键词。
+
+    Supported patterns / 支持的模式:
+        B3LYP-D4          → ORCA: D4
+        B3LYP-D3BJ        → ORCA: D3BJ
+        B3LYP-D3(BJ)      → ORCA: D3BJ
+        B3LYP-D3          → ORCA: D3ZERO
+        EmpiricalDispersion=GD3BJ  → ORCA: D3BJ
+        EmpiricalDispersion=GD3    → ORCA: D3ZERO
+
+    Parameters
+    ----------
+    route : str
+        Gaussian route section / Gaussian route 部分
+
+    Returns
+    -------
+    str
+        ORCA dispersion keyword, or empty string if none detected
+        ORCA 色散校正关键词, 未检测到时返回空字符串
+    """
+    route_lower = route.lower()
+
+    # High-priority: check for EmpiricalDispersion=
+    # 高优先级: 检查 EmpiricalDispersion=
+    m = re.search(r'empiricaldispersion\s*=\s*(\w+)', route_lower)
+    if m:
+        key = m.group(1)
+        if key in DISPERSION_MAP:
+            return DISPERSION_MAP[key]
+
+    # Check functional suffix: e.g. B3LYP-D4, B3LYP-D3BJ, B3LYP-D3(BJ)
+    # 检查泛函后缀: 如 B3LYP-D4, B3LYP-D3BJ, B3LYP-D3(BJ)
+    # Match "-D4", "-D3BJ", "-D3(BJ)", "-D3", "-D2" after a functional name
+    m = re.search(r'\b[a-z0-9]+(-d\d[^\s/,]*)', route_lower)
+    if m:
+        suffix = m.group(1)  # e.g. "-d4", "-d3bj", "-d3(bj)", "-d3"
+        # Normalize: remove parentheses and extra chars
+        suffix_clean = suffix.replace('(', '').replace(')', '')
+        if suffix_clean in DISPERSION_MAP:
+            return DISPERSION_MAP[suffix_clean]
+
+    return ""
+
+
+# ============================================================================
 # ORCA Input Generator / ORCA 输入文件生成器
 # ============================================================================
 
@@ -439,6 +510,7 @@ def write_orca_input(
     nprocs: int = NPROCS,
     memory: int = MEMORY,
     maxiter: int = SCF_MAXITER,
+    dispersion: str = "",
     extra_keywords: str = "",
     output_path: str = "orca.inp",
 ) -> str:
@@ -466,6 +538,9 @@ def write_orca_input(
         Memory per core in MB / 每核内存 (MB)
     maxiter : int
         Max SCF iterations / SCF 最大迭代次数
+    dispersion : str
+        ORCA dispersion keyword, e.g. 'D4', 'D3BJ', '' for none
+        ORCA 色散校正关键词, 如 'D4', 'D3BJ', '' 表示不使用
     extra_keywords : str
         Additional ORCA keywords / 额外的 ORCA 关键词
     output_path : str
@@ -480,8 +555,10 @@ def write_orca_input(
     for symbol, x, y, z in atoms:
         xyz_block += f"  {symbol:<3s}  {x:14.8f}  {y:14.8f}  {z:14.8f}\n"
 
+    # Build the ! keyword line / 构建 ! 关键词行
+    disp_str = f" {dispersion}" if dispersion else ""
     orca_input = textwrap.dedent(f"""\
-        ! {method.upper()} {basis} TightSCF EnGrad
+        ! {method.upper()}{disp_str} {basis} TightSCF EnGrad
         %pal nprocs {nprocs} end
         %maxcore {memory}
         %scf
@@ -883,6 +960,11 @@ def main():
              f"ORCA 可执行文件路径 (默认: {ORCA_CMD})"
     )
     parser.add_argument(
+        '--dispersion', '-d', type=str, default=None,
+        help="Dispersion correction: D4, D3BJ, D3ZERO, D2 (default: auto-detect from route)\n"
+             "色散校正: D4, D3BJ, D3ZERO, D2 (默认: 自动检测)"
+    )
+    parser.add_argument(
         '--extra', type=str, default="",
         help="Extra ORCA keywords to append to input file\n"
              "传递给 ORCA 的额外关键词"
@@ -931,7 +1013,15 @@ def main():
             if args.basis:
                 basis = args.basis
 
+        # ── Step 2a.5: Detect dispersion correction ──
+        # 步骤 2a.5: 检测色散校正
+        if args.dispersion is not None:
+            dispersion = args.dispersion
+        else:
+            dispersion = parse_dispersion(g16_inp.route)
+
         print(f"[orca_scf] Method={method}  Basis={basis}  "
+              f"Dispersion={dispersion if dispersion else 'none'}  "
               f"Charge={charge}  Mult={mult}", file=sys.stderr)
 
         # ── Step 2b: Determine nprocs and memory ──
@@ -964,6 +1054,7 @@ def main():
             nprocs=nprocs,
             memory=memory_per_core,
             maxiter=args.maxiter,
+            dispersion=dispersion,
             extra_keywords=args.extra,
             output_path=orca_inp,
         )
